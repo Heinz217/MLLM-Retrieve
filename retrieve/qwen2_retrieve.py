@@ -1,0 +1,252 @@
+import os
+import sys
+import io
+sys.path.append('/root/MLLM-Retrieve')
+
+import torch
+import torch.nn.functional as F
+import matplotlib.pyplot as plt
+import seaborn as sns
+import numpy as np
+import glob
+
+from PIL import Image
+from transformers import AutoProcessor, Qwen2VLForConditionalGeneration
+from transformers import AutoModelForCausalLM, InternVLConfig, InternVLProcessor
+import torch
+import torch.nn.functional as F
+import pandas as pd
+from tqdm import tqdm
+from accelerate import Accelerator
+import accelerate
+from torch.utils.data import DataLoader
+import argparse
+from collators.eval_collator import EvalDataCollator
+from utils.embeddings import mean_pooling
+from utils.sample import sample_dataset
+from dataset.it2i import ImageText2ImageDataset # task7
+from dataset.i2i import Image2ImageDataset # task5
+from dataset.i2t import Image2TextDataset # task4
+from dataset.it2i import ImageText2ImageDataset # task7
+from dataset.it2it import ImageText2ImageTextDataset # task8
+from dataset.it2t import ImageText2TextDataset # task6
+from dataset.t2i import Text2ImageDataset # task1
+from dataset.t2it import Text2ImageTextDataset # task3
+from dataset.t2t import Text2TextDataset # task2
+import matplotlib.pyplot as plt
+
+TASK_MAP = {
+    1: Text2ImageDataset,
+    2: Text2TextDataset,
+    3: Text2ImageTextDataset,
+    4: Image2TextDataset,
+    5: Image2ImageDataset,
+    6: ImageText2TextDataset,
+    7: ImageText2ImageDataset,
+    8: ImageText2ImageTextDataset
+}
+
+def get_datasets(task_num, query_df, corpus_df, qrels_df):
+
+    if task_num not in TASK_MAP:
+        raise ValueError(f"Unsupported task_num: {task_num}")
+    DatasetClass = TASK_MAP[task_num]
+    
+    query_dataset = DatasetClass(query_df, corpus_df, qrels_df, type="query")
+    cand_dataset = DatasetClass(query_df, corpus_df, qrels_df, type="corpus")
+    
+    return query_dataset, cand_dataset
+
+def tensors_to_device(data, device, dtype=torch.float16):
+    for key in list(data.keys()):
+        if isinstance(data[key], torch.Tensor):
+            if key == 'pixel_values':
+                data[key] = data[key].to(device).to(dtype)
+            else:
+                data[key] = data[key].to(device)
+    return data
+
+def extract_embeddings(dataloader, model, accelerator, device, return_hidden=False):
+    features, ids = [], []
+    all_hidden, all_attn = [], []
+    with torch.no_grad():
+        for batch in tqdm(dataloader, disable=not accelerator.is_main_process):
+            batch = tensors_to_device(batch, device, model.dtype)
+            outputs = model(**batch, inference=True, output_hidden_states=True)
+            last_hidden_states = outputs.hidden_states[-1]  # (B, L, D)
+            pooled = mean_pooling(last_hidden_states, batch['attention_mask'])  # (B, D)
+            pooled = F.normalize(pooled, dim=-1)
+
+            pooled = accelerator.gather_for_metrics(pooled)
+            # gather ids (list)
+            batch_ids = accelerate.utils.gather_object(batch['ids'])[:len(pooled)]
+
+            features.append(pooled)
+            ids.extend(batch_ids)
+
+            if return_hidden:
+                hidden_g = accelerator.gather_for_metrics(last_hidden_states) 
+                attn_g = accelerator.gather_for_metrics(batch['attention_mask'])
+                all_hidden.append(hidden_g)
+                all_attn.append(attn_g)
+
+    features = torch.cat(features, dim=0) if len(features) > 0 else torch.empty(0)
+    if return_hidden:
+        all_hidden = torch.cat(all_hidden, dim=0) if len(all_hidden) > 0 else torch.empty(0)
+        all_attn = torch.cat(all_attn, dim=0) if len(all_attn) > 0 else torch.empty(0)
+        return features, ids, all_hidden, all_attn
+    return features, ids
+
+def shrinkage_whiten_optimized(X, alpha=0.1, batch_size=51200):
+    device = X.device
+    N, D = X.shape
+
+    mean = torch.zeros((1, D), device=device)
+    for i in tqdm(range(0, N, batch_size), desc="Calculating Mean"):
+        batch = X[i : i + batch_size].to(torch.float32)
+        mean += torch.sum(batch, dim=0, keepdim=True)
+    mean /= N
+
+    cov = torch.zeros((D, D), device=device)
+    for i in tqdm(range(0, N, batch_size), desc="Calculating Covariance"):
+        batch = X[i : i + batch_size].to(torch.float32)
+        batch_centered = batch - mean
+        cov += batch_centered.T @ batch_centered
+    cov /= (N - 1)
+
+    shrink_cov = (1 - alpha) * cov + alpha * torch.trace(cov) / D * torch.eye(D, device=device)
+    U, S, _ = torch.linalg.svd(shrink_cov)
+    W = U @ torch.diag(1.0 / torch.sqrt(S + 1e-5)) @ U.T
+
+    X_white = torch.empty_like(X, dtype=torch.float32)
+    
+    for i in tqdm(range(0, N, batch_size), desc="Applying Whitening"):
+        batch = X[i : i + batch_size].to(torch.float32)
+        batch_centered = batch - mean
+        transformed = batch_centered @ W
+        X_white[i : i + batch_size] = F.normalize(transformed, dim=1)
+        
+    return X_white
+
+def evaluate_retrieve(model, processor, query_df, corpus_df, qrels_df, batch_size,
+                           accelerator, device, alpha=1.0, task_num=1):
+    
+    query_dataset, cand_dataset = get_datasets(task_num, query_df, corpus_df, qrels_df)
+
+    query_loader = DataLoader(query_dataset, batch_size=batch_size, shuffle=False,
+                              collate_fn=EvalDataCollator(tokenizer=processor.tokenizer, processor=processor))
+    cand_loader = DataLoader(cand_dataset, batch_size=batch_size, shuffle=False,
+                             collate_fn=EvalDataCollator(tokenizer=processor.tokenizer, processor=processor))
+
+    query_loader, cand_loader, model = accelerator.prepare(query_loader, cand_loader, model)
+
+    query_features, query_ids = extract_embeddings(query_loader, model, accelerator, device)
+    cand_features, cand_ids = extract_embeddings(cand_loader, model, accelerator, device)
+
+    print(f"Query features: {query_features.size()}, Candidate features: {cand_features.size()}")
+
+    raw_query_features = query_features
+    raw_cand_features = cand_features
+
+    def postprocess_and_eval(query_features, cand_features, method="pca", dim=512):
+        if method == "shrinkage":
+            query_zca = shrinkage_whiten_optimized(query_features)
+            cand_zca = shrinkage_whiten_optimized(cand_features)
+            print("finish shrinkage whitening")
+            return query_zca, cand_zca
+        
+        elif method == "base":
+            return query_features, cand_features
+
+        else:
+            raise ValueError(f"Unknown method {method}")
+
+    def evaluate_torch_optimized(query_features, cand_features, query_ids, cand_ids, qrels_df, topk=(1, 5, 10), batch_size=512):
+        device = query_features.device
+        num_queries = query_features.shape[0]
+        max_k = max(topk)
+        
+        id2index = {cid: idx for idx, cid in enumerate(cand_ids)}
+        relevant_indices_list = []
+        for qid in query_ids:
+            relevant_cids = qrels_df[qrels_df['query-id'] == qid]['corpus-id'].tolist()
+            indices = [id2index[cid] for cid in relevant_cids if cid in id2index]
+            relevant_indices_list.append(indices)
+        all_topk_idx = []
+        
+        print(f"Starting retrieval in batches (size={batch_size})...")
+        for i in tqdm(range(0, num_queries, batch_size), desc="Retrieving"):
+            batch_queries = query_features[i : i + batch_size]  # (batch, dim)
+            
+            batch_sims = torch.matmul(batch_queries, cand_features.T)
+            
+            _, batch_topk_idx = torch.topk(batch_sims, max_k, dim=1)
+            
+            all_topk_idx.append(batch_topk_idx.cpu()) 
+            
+        all_topk_idx = torch.cat(all_topk_idx, dim=0).numpy()
+
+        results = {}
+        for k in topk:
+            hit = 0
+            for q_idx, relevant_indices in enumerate(relevant_indices_list):
+                if not relevant_indices:
+                    continue
+                
+                predicted_indices = all_topk_idx[q_idx, :k]
+                if set(predicted_indices) & set(relevant_indices):
+                    hit += 1
+            
+            results[f"Recall@{k}"] = hit / num_queries
+        return results
+
+    for method in ["shrinkage", "base"]:
+        # q_proc, c_proc = postprocess_and_eval(q_np, c_np, method=method, dim=512)
+        q_proc, c_proc = postprocess_and_eval(query_features, cand_features, method=method, dim=512)
+        result = evaluate_torch_optimized(q_proc, c_proc, query_ids, cand_ids, qrels_df)
+        print(f"{method.upper()}:", result)
+
+def main(args):
+    model = Qwen2VLForConditionalGeneration.from_pretrained(
+        args.model_path, torch_dtype=torch.float16, low_cpu_mem_usage=True
+    )
+    processor = AutoProcessor.from_pretrained(args.model_path)
+
+    accelerator = Accelerator()
+    device = accelerator.device
+
+    print(f"Loading data from: {args.dataset_path}")
+    
+    query_df = pd.read_parquet(os.path.join(args.dataset_path, "query-00000-of-00001.parquet"))
+    qrels_df = pd.read_parquet(os.path.join(args.dataset_path, "qrels-00000-of-00001.parquet"))
+    
+    corpus_files = sorted(glob.glob(os.path.join(args.dataset_path, "corpus-*.parquet")))
+    corpus_df = pd.concat([pd.read_parquet(f) for f in corpus_files], ignore_index=True)
+    
+    print(f"Loaded Task {args.task_num}: corpus {len(corpus_df)}, queries {len(query_df)}")
+
+    # if you want to evaluate on full dataset, uncomment below
+    # eval_q, eval_c, eval_rel = sample_dataset(query_df, corpus_df, qrels_df, num_samples=1000, seed=42) 
+    # if you want to sample one candidate per query for quick test, uncomment below
+    # eval_q, eval_c, eval_rel = sample_dataset_one_to_one(query_df, corpus_df, qrels_df, num_samples=len(query_df), seed=42)      
+    
+    eval_q = query_df
+    eval_c = corpus_df
+    eval_rel = qrels_df
+
+    evaluate_retrieve(
+        model, processor, eval_q, eval_c, eval_rel, args.batch_size,
+        accelerator, device, alpha=0.6, task_num=args.task_num
+    )
+
+    return
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--model_path', type=str)
+    parser.add_argument('--batch_size', type=int, default=16)
+    parser.add_argument('--dataset_path', type=str, required=True)
+    parser.add_argument('--task_num', type=int, required=True)
+    args = parser.parse_args()
+    main(args)
